@@ -3,6 +3,7 @@ package audiotransport
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -65,6 +66,21 @@ func TestVideoRateAllowsAKeyframeBurst(t *testing.T) {
 	}
 	if !b.allowAt(now.Add(2*time.Second/videoRatePerSecond), k.rate, k.burst) {
 		t.Fatal("didn't refill")
+	}
+}
+
+// A 4K share at 240 fps at its 119 Mbit/s floor, plus one short last piece a frame and its sound, gets through.
+func TestVideoRateFits4KAt240(t *testing.T) {
+	k := newVideoHub().kind
+	floorBits := 3840.0 * 2160 * 240 * 0.06 // the clients' share_kbps_floor: 0.06 bits a pixel
+	pieces := math.Ceil(floorBits/8/maxPieceBytes) + 240 + 400
+	every := time.Duration(float64(time.Second) / pieces)
+	now := time.Now()
+	var b bucket
+	for i := 0; i < int(pieces)*3; i++ {
+		if !b.allowAt(now.Add(time.Duration(i)*every), k.rate, k.burst) {
+			t.Fatalf("refused piece %d of %v a second", i, pieces)
+		}
 	}
 }
 

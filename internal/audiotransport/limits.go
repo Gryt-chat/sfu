@@ -43,8 +43,9 @@ func validVideoDatagram(b []byte) bool {
 const (
 	ratePerSecond = 500
 	rateBurst     = 50
-	// About 105 Mbit/s of video, enough for 4K at 240 fps, with room for one whole keyframe at once.
-	videoRatePerSecond = 12000
+	// About 140 Mbit/s of video. A 4K share at 240 fps has a 119 Mbit/s floor, about 14200 pieces a second
+	// with its sound, so this leaves some 12% over. The burst is room for one whole keyframe at once.
+	videoRatePerSecond = 16000
 	videoRateBurst     = maxPieces
 )
 
