@@ -218,3 +218,34 @@ func TestOfferNamesEveryAddress(t *testing.T) {
 		t.Fatalf("offer = %+v", o)
 	}
 }
+
+// GRYT-2569: a sender without `speak` reaches nobody, and is heard again once it has it back.
+func TestHubDropsAudioFromASenderThatMayNotSpeak(t *testing.T) {
+	h := newHub()
+	may := map[string]bool{"b": true}
+	h.allowed = func(peerID string) bool { return may[peerID] }
+	a, b := &fakeSession{}, &fakeSession{}
+	ma := h.join("room-1", "a", a, nil)
+	h.join("room-1", "b", b, nil)
+
+	h.forward(ma, packet(20), time.Now())
+	if len(b.got) != 0 || h.dropped.refused != 1 {
+		t.Fatalf("a sender without speak was heard: %v", b.got)
+	}
+	may["a"] = true
+	h.forward(ma, packet(20), time.Now())
+	if len(b.got) != 1 {
+		t.Fatal("speak given back, but the sender stayed silent")
+	}
+}
+
+func TestVirtualMembersSkipTheSpeakGate(t *testing.T) {
+	s := New(0, []string{"203.0.113.7"})
+	s.MaySpeak(func(string) bool { return false })
+	listener := &fakeSession{}
+	s.hub.join("room-1", "client", listener, nil)
+	s.JoinVirtual("room-1", "virtual:discord:1", nil).Send(packet(20))
+	if len(listener.got) != 1 {
+		t.Fatal("the server's own virtual member was held to a client's speak")
+	}
+}

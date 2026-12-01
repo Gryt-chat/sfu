@@ -38,8 +38,10 @@ type hub struct {
 	nextID uint32
 	// changed is told a room's member list moved, outside the lock (GRYT-1830).
 	changed func(roomID string)
+	// allowed gates a member's datagrams on its live claims; nil lets everyone through.
+	allowed func(peerID string) bool
 	// Counters, for metrics and tests.
-	dropped struct{ malformed, rate uint64 }
+	dropped struct{ malformed, rate, refused uint64 }
 }
 
 func newHub() *hub { return &hub{kind: audioKind, rooms: map[string]map[string]*member{}} }
@@ -135,6 +137,11 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 		for _, send := range sends {
 			send()
 		}
+		return
+	}
+	if h.allowed != nil && !m.virtual && !h.allowed(m.peerID) {
+		h.dropped.refused++
+		h.mu.Unlock()
 		return
 	}
 	if !h.kind.valid(b) {
