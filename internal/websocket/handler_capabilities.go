@@ -43,6 +43,18 @@ func (p *livePeers) userOf(clientID string) (string, bool) {
 	return peer.userID, ok
 }
 
+// maySpeak is whether a connected peer's live claims hold `speak`; an unknown peer may not.
+func (p *livePeers) maySpeak(clientID string) bool {
+	p.mu.Lock()
+	peer, ok := p.peers[clientID]
+	p.mu.Unlock()
+	if !ok || peer.claims == nil {
+		return false
+	}
+	claims, _ := peer.claims.Snapshot()
+	return claims.Can(auth.CapSpeak)
+}
+
 // set gives every peer of this user in this room new claims, and says how many it found.
 func (p *livePeers) set(roomID, userID string, claims auth.Claims) int {
 	p.mu.Lock()

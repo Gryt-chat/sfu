@@ -101,6 +101,10 @@ func (s *Server) OnSenders(fn func(roomID string, senders map[string]uint32)) {
 	s.hub.changed = func(roomID string) { fn(roomID, s.hub.senders(roomID)) }
 }
 
+// MaySpeak drops every audio datagram from a peer fn says no to, checked per packet so a change
+// mid-call applies at once. Virtual members are the server's own and skip it. Set it before serving.
+func (s *Server) MaySpeak(fn func(peerID string) bool) { s.hub.allowed = fn }
+
 // Senders is who sends on the transport in a room right now, by peer.
 func (s *Server) Senders(roomID string) map[string]uint32 { return s.hub.senders(roomID) }
 
