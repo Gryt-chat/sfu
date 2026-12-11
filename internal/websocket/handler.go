@@ -89,6 +89,7 @@ type AudioTransport interface {
 	Senders(roomID string) map[string]uint32
 	JoinVirtual(roomID, peerID string, out func([]byte)) *audiotransport.Virtual
 	MaySpeak(fn func(peerID string) bool)
+	MayShare(fn func(peerID, capability string) bool)
 }
 
 type Handler struct {
@@ -108,6 +109,7 @@ func (h *Handler) SetAudioTransport(a AudioTransport) {
 	h.audio = a
 	a.OnSenders(h.sendAudioSenders)
 	a.MaySpeak(h.live.maySpeak)
+	a.MayShare(h.live.mayShare)
 	if v, ok := a.(interface {
 		OnVideoSenders(fn func(roomID string, senders map[string]uint32))
 	}); ok {

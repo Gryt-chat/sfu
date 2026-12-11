@@ -38,8 +38,8 @@ type hub struct {
 	nextID uint32
 	// changed is told a room's member list moved, outside the lock (GRYT-1830).
 	changed func(roomID string)
-	// allowed gates a member's datagrams on its live claims; nil lets everyone through.
-	allowed func(peerID string) bool
+	// allowed gates a member's valid datagram on its live claims; nil lets everyone through.
+	allowed func(peerID string, b []byte) bool
 	// Counters, for metrics and tests.
 	dropped struct{ malformed, rate, refused uint64 }
 }
@@ -139,13 +139,13 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 		}
 		return
 	}
-	if h.allowed != nil && !m.virtual && !h.allowed(m.peerID) {
-		h.dropped.refused++
+	if !h.kind.valid(b) {
+		h.dropped.malformed++
 		h.mu.Unlock()
 		return
 	}
-	if !h.kind.valid(b) {
-		h.dropped.malformed++
+	if h.allowed != nil && !m.virtual && !h.allowed(m.peerID, b) {
+		h.dropped.refused++
 		h.mu.Unlock()
 		return
 	}

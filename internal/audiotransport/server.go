@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+
+	"sfu-v2/internal/auth"
 )
 
 // The HTTP/3 settings a browser checks before it opens a WebTransport session (draft-ietf-webtrans-http3).
@@ -103,7 +105,23 @@ func (s *Server) OnSenders(fn func(roomID string, senders map[string]uint32)) {
 
 // MaySpeak drops every audio datagram from a peer fn says no to, checked per packet so a change
 // mid-call applies at once. Virtual members are the server's own and skip it. Set it before serving.
-func (s *Server) MaySpeak(fn func(peerID string) bool) { s.hub.allowed = fn }
+func (s *Server) MaySpeak(fn func(peerID string) bool) {
+	s.hub.allowed = func(peerID string, _ []byte) bool { return fn(peerID) }
+}
+
+// MayShare is MaySpeak for the video hub: track 0 is a camera and needs share_video, the rest are a share's
+// windows and sound and need share_screen. Does nothing while video is off.
+func (s *Server) MayShare(fn func(peerID, capability string) bool) {
+	if s.video == nil {
+		return
+	}
+	s.video.allowed = func(peerID string, b []byte) bool {
+		if b[2] == 0 {
+			return fn(peerID, auth.CapShareVideo)
+		}
+		return fn(peerID, auth.CapShareScreen)
+	}
+}
 
 // Senders is who sends on the transport in a room right now, by peer.
 func (s *Server) Senders(roomID string) map[string]uint32 { return s.hub.senders(roomID) }

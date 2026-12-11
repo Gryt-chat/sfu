@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"sfu-v2/internal/auth"
 )
 
 func packet(n int) []byte {
@@ -223,7 +225,7 @@ func TestOfferNamesEveryAddress(t *testing.T) {
 func TestHubDropsAudioFromASenderThatMayNotSpeak(t *testing.T) {
 	h := newHub()
 	may := map[string]bool{"b": true}
-	h.allowed = func(peerID string) bool { return may[peerID] }
+	h.allowed = func(peerID string, _ []byte) bool { return may[peerID] }
 	a, b := &fakeSession{}, &fakeSession{}
 	ma := h.join("room-1", "a", a, nil)
 	h.join("room-1", "b", b, nil)
@@ -247,5 +249,31 @@ func TestVirtualMembersSkipTheSpeakGate(t *testing.T) {
 	s.JoinVirtual("room-1", "virtual:discord:1", nil).Send(packet(20))
 	if len(listener.got) != 1 {
 		t.Fatal("the server's own virtual member was held to a client's speak")
+	}
+}
+
+// GRYT-2691: a camera needs share_video and a share's windows and sound need share_screen, as on WebRTC.
+func TestVideoHubGatesCameraAndScreenApart(t *testing.T) {
+	s := New(0, nil)
+	s.EnableVideo()
+	may := map[string]bool{auth.CapShareScreen: true}
+	s.MayShare(func(peerID, capability string) bool { return may[capability] })
+	a, b := &fakeSession{}, &fakeSession{}
+	ma := s.video.join("room-1", "a", a, nil)
+	s.video.join("room-1", "b", b, nil)
+
+	s.video.forward(ma, pieceOfFrame(0, 1, 0, 1), time.Now())
+	if len(b.got) != 0 || s.video.dropped.refused != 1 {
+		t.Fatal("a camera went out without share_video")
+	}
+	s.video.forward(ma, pieceOfFrame(1, 1, 0, 1), time.Now())
+	s.video.forward(ma, pieceOfFrame(0x81, 1, 0, 1), time.Now())
+	if len(b.got) != 2 {
+		t.Fatalf("a share with share_screen reached %d of 2", len(b.got))
+	}
+	may[auth.CapShareScreen] = false
+	s.video.forward(ma, pieceOfFrame(1, 2, 0, 1), time.Now())
+	if len(b.got) != 2 {
+		t.Fatal("share_screen taken away, but the share still went out")
 	}
 }
