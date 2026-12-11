@@ -23,6 +23,8 @@ type member struct {
 	rate   bucket
 	// controls is a viewer's own budget for requests, apart from what it sends.
 	controls bucket
+	// pings and pongs are the voice engine's round-trip probes, each on a budget of its own apart from audio.
+	pings, pongs bucket
 	// resendCredit is the bytes of resends this viewer may still get: what it was sent, up to resendCreditMax.
 	resendCredit int
 	// video is a video sender's kept pieces, made on its first piece or first request about it.
@@ -151,7 +153,7 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 		h.mu.Unlock()
 		return
 	}
-	if !m.rate.allowAt(now, h.kind.rate, h.kind.burst) {
+	if !m.allow(h.kind, b, now) {
 		h.dropped.rate++
 		h.mu.Unlock()
 		return

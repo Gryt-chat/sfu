@@ -63,6 +63,12 @@ var (
 	videoKind = kind{header: videoHeaderBytes, valid: validVideoDatagram, rate: videoRatePerSecond, burst: videoRateBurst, controls: true}
 )
 
+// Every member pings each other once a second and answers each one; a member pinging faster floods the room.
+const (
+	pingsPerSecond = 10
+	pongsPerSecond = 100
+)
+
 type bucket struct {
 	tokens float64
 	last   time.Time
@@ -85,4 +91,15 @@ func (b *bucket) allowAt(now time.Time, rate, burst float64) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// allow spends from m's budget for a valid datagram: its kind's, or for an audio probe, the pings' or the pongs'.
+func (m *member) allow(k kind, b []byte, now time.Time) bool {
+	if k.controls || b[1]&probeFlag == 0 {
+		return m.rate.allowAt(now, k.rate, k.burst)
+	}
+	if b[headerBytes] == probePing {
+		return m.pings.allowAt(now, pingsPerSecond, pingsPerSecond)
+	}
+	return m.pongs.allowAt(now, pongsPerSecond, pongsPerSecond)
 }

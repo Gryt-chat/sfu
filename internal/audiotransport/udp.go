@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -45,11 +46,13 @@ type udpSession struct {
 	member *member
 	// heard is when addr last sent a genuine packet; past addrTTL it has to answer a challenge again.
 	heard time.Time
-	// pending is an address the session's newest packet came from, waiting for a pong to nonce.
+	// pending is an address the session's newest packet came from, waiting for a pong to one of nonces.
 	pending    *net.UDPAddr
-	nonce      uint32
+	nonces     []uint32
+	issued     time.Time
 	challenged time.Time
-	guesses    int
+	// guesses spends a token on every pong checked against nonces, so they can't be guessed at the packet rate.
+	guesses bucket
 }
 
 // SendDatagram seals a forwarded packet (sender id, header, Opus) for this receiver and sends it to the address that
@@ -262,25 +265,31 @@ func (u *udpListener) follow(s *udpSession, addr *net.UDPAddr, clear, secret []b
 		return false
 	}
 	s.mu.Lock()
-	if nonce, ok := pongNonce(clear, secret); ok && sameAddr(s.pending, addr) {
-		if nonce == s.nonce {
-			s.addr, s.heard, s.pending = addr, now, nil
+	if nonce, ok := pongNonce(clear, secret); ok && sameAddr(s.pending, addr) && s.guesses.allowAt(now, guessRate, guessRate) {
+		if slices.Contains(s.nonces, nonce) {
+			s.addr, s.heard, s.pending, s.nonces = addr, now, nil, nil
 			s.mu.Unlock()
 			return true
-		}
-		// Pongs to other members' pings come from here too; past a few, the nonce is being guessed.
-		if s.guesses++; s.guesses >= maxGuesses {
-			s.pending = nil
 		}
 	}
 	if now.Sub(s.challenged) < challengeGap {
 		s.mu.Unlock()
 		return false
 	}
-	var n [4]byte
-	_, _ = rand.Read(n[:])
-	s.pending, s.nonce, s.challenged, s.guesses = addr, binary.BigEndian.Uint32(n[:]), now, 0
-	nonce := s.nonce
+	if !sameAddr(s.pending, addr) {
+		s.pending, s.nonces = addr, nil
+	}
+	// The same nonce is pinged again until it's challengeLife old, so a pong slower than challengeGap still counts.
+	if len(s.nonces) == 0 || now.Sub(s.issued) >= challengeLife {
+		var n [4]byte
+		_, _ = rand.Read(n[:])
+		if s.nonces = append(s.nonces, binary.BigEndian.Uint32(n[:])); len(s.nonces) > keptNonces {
+			s.nonces = s.nonces[1:]
+		}
+		s.issued = now
+	}
+	s.challenged = now
+	nonce := s.nonces[len(s.nonces)-1]
 	s.mu.Unlock()
 	_ = s.sendTo(addr, ping(nonce))
 	return false
@@ -308,11 +317,13 @@ func sameAddr(a, b *net.UDPAddr) bool {
 // The voice engine's round-trip probe (@gryt/voice native/core/engine.c): flag 2 on the header, then ping 1 and a
 // nonce, or pong 2, the nonce and a u16 hold time. The engine answers a ping from anyone, sender id 0 included.
 const (
-	probeFlag    = 2
-	probePing    = 1
-	probePong    = 2
-	challengeGap = 250 * time.Millisecond
-	maxGuesses   = 8
+	probeFlag     = 2
+	probePing     = 1
+	probePong     = 2
+	challengeGap  = 250 * time.Millisecond
+	challengeLife = 2 * time.Second
+	keptNonces    = 4
+	guessRate     = 20
 	// The voice engine keeps alive every 2 s, so an address quiet this long has gone.
 	addrTTL = 30 * time.Second
 )
