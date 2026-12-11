@@ -254,14 +254,15 @@ func TestUDPVideoFollowsTheAudioSessionsAddress(t *testing.T) {
 	}
 }
 
-// GRYT-2691: the last counter is used once, then the session ends rather than seal under a counter again.
+// GRYT-2691: the last counter is used once, then the session ends, and says so, rather than seal under one again.
 func TestUDPSessionEndsBeforeItsCounterWraps(t *testing.T) {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	var spent string
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}, spent: func(p string) { spent = p }}
 	go func() { _ = u.serve() }()
 	o, _ := u.offer("a", "room", time.Now())
 	c, sfu, key := dialOffer(t, o)
@@ -288,6 +289,9 @@ func TestUDPSessionEndsBeforeItsCounterWraps(t *testing.T) {
 	u.mu.Unlock()
 	if still || len(u.hub.senders("room")) != 0 {
 		t.Fatal("the spent session is still in the hub")
+	}
+	if spent != "a" {
+		t.Fatalf("told %q its session was spent, want a", spent)
 	}
 }
 

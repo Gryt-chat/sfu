@@ -56,6 +56,8 @@ type Server struct {
 
 	mu  sync.Mutex
 	udp *udpListener
+	// spent is told a peer's UDP session ended on a spent counter.
+	spent func(peerID string)
 }
 
 // New listens on UDP port and tells clients to reach it at each of hosts (the SFU's public addresses).
@@ -131,6 +133,10 @@ func (s *Server) Withhold(fn func(roomID, to, from string, audio bool) bool) {
 		s.video.withheld = fn
 	}
 }
+
+// OnSpent calls fn with a peer whose UDP session ran out of counters, so it can be made to join again. Set it before
+// ListenUDP.
+func (s *Server) OnSpent(fn func(peerID string)) { s.spent = fn }
 
 // Senders is who sends on the transport in a room right now, by peer.
 func (s *Server) Senders(roomID string) map[string]uint32 { return s.hub.senders(roomID) }
