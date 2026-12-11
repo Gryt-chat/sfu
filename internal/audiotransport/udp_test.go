@@ -2,9 +2,11 @@ package audiotransport
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -75,6 +77,27 @@ func dialOffer(t *testing.T, o *UDPOffer) (*net.UDPConn, *net.UDPAddr, []byte) {
 	return c, sfu, key
 }
 
+// answer reads the SFU's ping on c and sends back its pong, as the voice engine does.
+func answer(t *testing.T, c *net.UDPConn, sfu *net.UDPAddr, aead cipher.AEAD, session, counter uint32) {
+	t.Helper()
+	buf := make([]byte, 2048)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := c.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no ping: %v", err)
+	}
+	var r replay
+	clear, secret, ok := open(aead, dirFromSFU, buf[:n], senderBytes+headerBytes, &r)
+	if !ok || binary.BigEndian.Uint32(clear) != 0 || clear[senderBytes+1]&probeFlag == 0 || len(secret) != 5 || secret[0] != probePing {
+		t.Fatalf("not a ping: %x", buf[:n])
+	}
+	pong := append(packet(0), probePong, 0, 0, 0, 0, 0, 0)
+	pong[1] = probeFlag
+	copy(pong[headerBytes+1:], secret[1:])
+	_, _ = c.WriteToUDP(seal(aead, dirToSFU, session, counter, pong[:headerBytes], pong[headerBytes:]), sfu)
+	time.Sleep(30 * time.Millisecond)
+}
+
 // Two clients in a room over real UDP: A's packet reaches B with A's sender id, sealed for B; nothing else does.
 func TestUDPForwardsSealedForEachReceiver(t *testing.T) {
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -97,7 +120,7 @@ func TestUDPForwardsSealedForEachReceiver(t *testing.T) {
 	if _, err := cb.WriteToUDP(seal(aeadB, dirToSFU, ob.Session, 1, hello[:headerBytes], hello[headerBytes:]), sfu); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	answer(t, cb, sfu, aeadB, ob.Session, 2)
 
 	// Garbage, an unknown session and a forged packet are dropped unread.
 	_, _ = ca.WriteToUDP([]byte("not a packet at all, but long enough"), sfu)
@@ -190,7 +213,8 @@ func TestUDPSessionMovesOnlyAfterAPong(t *testing.T) {
 		return append(append([]byte{}, clear...), secret...)
 	}
 
-	sendB(old, 5, packet(10))
+	sendB(old, 4, packet(10))
+	answer(t, old, sfu, aeadB, ob.Session, 5)
 	sendB(late, 3, packet(10))
 	if heard(late) != nil {
 		t.Fatal("a late packet from a new address was answered")
@@ -217,7 +241,7 @@ func TestUDPSessionMovesOnlyAfterAPong(t *testing.T) {
 // A video session has no ping to answer, so it only follows its peer to the IP the audio session is at.
 func TestUDPVideoFollowsTheAudioSessionsAddress(t *testing.T) {
 	u := &udpListener{hub: newHub(), video: newVideoHub(), sessions: map[uint32]*udpSession{}}
-	audio := &udpSession{peerID: "a", hub: u.hub, addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 5}}
+	audio := &udpSession{peerID: "a", hub: u.hub, addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 5}, heard: time.Now()}
 	video := &udpSession{peerID: "a", hub: u.video, addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 6}}
 	u.sessions[1], u.sessions[2] = audio, video
 	u.follow(video, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 7}, nil, nil, time.Now())
@@ -227,5 +251,121 @@ func TestUDPVideoFollowsTheAudioSessionsAddress(t *testing.T) {
 	u.follow(video, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 9}, nil, nil, time.Now())
 	if video.addr.Port != 9 {
 		t.Fatal("video didn't follow to its audio's IP")
+	}
+}
+
+// GRYT-2691: the last counter is used once, then the session ends rather than seal under a counter again.
+func TestUDPSessionEndsBeforeItsCounterWraps(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	go func() { _ = u.serve() }()
+	o, _ := u.offer("a", "room", time.Now())
+	c, sfu, key := dialOffer(t, o)
+	aead, _ := chacha20poly1305.New(key)
+	p := packet(10)
+	_, _ = c.WriteToUDP(seal(aead, dirToSFU, o.Session, 1, p[:headerBytes], p[headerBytes:]), sfu)
+	answer(t, c, sfu, aead, o.Session, 2)
+
+	u.mu.Lock()
+	s := u.sessions[o.Session]
+	u.mu.Unlock()
+	s.mu.Lock()
+	s.out = math.MaxUint32 - 1
+	s.mu.Unlock()
+	out := append(make([]byte, senderBytes), packet(10)...)
+	if err := s.SendDatagram(out); err != nil {
+		t.Fatalf("the last counter was refused: %v", err)
+	}
+	if err := s.SendDatagram(out); err == nil {
+		t.Fatal("sent past the last counter")
+	}
+	u.mu.Lock()
+	_, still := u.sessions[o.Session]
+	u.mu.Unlock()
+	if still || len(u.hub.senders("room")) != 0 {
+		t.Fatal("the spent session is still in the hub")
+	}
+}
+
+// GRYT-2691: an address gets nothing but the ping until it answers, and again once it has been quiet past addrTTL.
+func TestUDPSendsOnlyAPingToAnAddressThatHasntAnswered(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	go func() { _ = u.serve() }()
+	oa, _ := u.offer("a", "room", time.Now())
+	ob, _ := u.offer("b", "room", time.Now())
+	ca, sfu, keyA := dialOffer(t, oa)
+	cb, _, keyB := dialOffer(t, ob)
+	aeadA, _ := chacha20poly1305.New(keyA)
+	aeadB, _ := chacha20poly1305.New(keyB)
+	p := packet(20)
+	var fromA, fromB uint32
+	speak := func() {
+		fromA++
+		_, _ = ca.WriteToUDP(seal(aeadA, dirToSFU, oa.Session, fromA, p[:headerBytes], p[headerBytes:]), sfu)
+	}
+	sendB := func() {
+		fromB++
+		_, _ = cb.WriteToUDP(seal(aeadB, dirToSFU, ob.Session, fromB, p[:headerBytes], p[headerBytes:]), sfu)
+		time.Sleep(30 * time.Millisecond)
+	}
+	silent := func() bool {
+		_ = cb.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		_, _, err := cb.ReadFromUDP(make([]byte, 2048))
+		return err != nil
+	}
+
+	sendB()
+	speak()
+	fromB++
+	answer(t, cb, sfu, aeadB, ob.Session, fromB)
+	if !silent() {
+		t.Fatal("A's audio reached B before B answered the ping")
+	}
+	speak()
+	if silent() {
+		t.Fatal("B answered the ping but heard nothing")
+	}
+
+	u.mu.Lock()
+	s := u.sessions[ob.Session]
+	u.mu.Unlock()
+	s.mu.Lock()
+	s.heard = time.Now().Add(-addrTTL - time.Second)
+	s.mu.Unlock()
+	speak()
+	if !silent() {
+		t.Fatal("an address quiet past addrTTL still got audio")
+	}
+	time.Sleep(challengeGap)
+	sendB()
+	answer(t, cb, sfu, aeadB, ob.Session, fromB+1)
+}
+
+// Pongs with the wrong nonce use up the challenge, so the nonce can't be guessed at the packet rate.
+func TestPongGuessesAreLimitedPerChallenge(t *testing.T) {
+	u := &udpListener{hub: newHub(), sessions: map[uint32]*udpSession{}}
+	at := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 5}
+	s := &udpSession{hub: u.hub, pending: at, nonce: 7, challenged: time.Now()}
+	pong := func(nonce byte) ([]byte, []byte) {
+		clear := packet(0)
+		clear[1] = probeFlag
+		return clear, []byte{probePong, 0, 0, 0, nonce, 0, 0}
+	}
+	for i := 0; i < maxGuesses; i++ {
+		clear, secret := pong(byte(100 + i))
+		u.follow(s, at, clear, secret, time.Now())
+	}
+	clear, secret := pong(7)
+	if u.follow(s, at, clear, secret, time.Now()) || s.addr != nil {
+		t.Fatal("the right nonce still counted after the guesses ran out")
 	}
 }

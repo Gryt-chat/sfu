@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"strconv"
 	"sync"
@@ -42,22 +43,32 @@ type udpSession struct {
 	addr   *net.UDPAddr
 	out    uint32
 	member *member
-	// pending is a new address the session's newest packet came from, waiting for a pong to nonce.
+	// heard is when addr last sent a genuine packet; past addrTTL it has to answer a challenge again.
+	heard time.Time
+	// pending is an address the session's newest packet came from, waiting for a pong to nonce.
 	pending    *net.UDPAddr
 	nonce      uint32
 	challenged time.Time
+	guesses    int
 }
 
-// SendDatagram seals a forwarded packet (sender id, header, Opus) for this receiver and sends it to the address its
-// first packet came from, or the last one that answered a challenge, so a phone that changes network is followed.
+// SendDatagram seals a forwarded packet (sender id, header, Opus) for this receiver and sends it to the address that
+// last answered a challenge, so a phone that changes network is followed. Nothing goes out before one has.
 func (s *udpSession) SendDatagram(b []byte) error {
-	s.mu.Lock()
-	addr := s.addr
-	s.mu.Unlock()
+	addr := s.at(time.Now())
 	if addr == nil {
 		return errors.New("no address yet")
 	}
 	return s.sendTo(addr, b)
+}
+
+func (s *udpSession) at(now time.Time) *net.UDPAddr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.Sub(s.heard) > addrTTL {
+		return nil
+	}
+	return s.addr
 }
 
 func (s *udpSession) sendTo(addr *net.UDPAddr, b []byte) error {
@@ -66,11 +77,25 @@ func (s *udpSession) sendTo(addr *net.UDPAddr, b []byte) error {
 		return errors.New("short datagram")
 	}
 	s.mu.Lock()
+	if s.out == math.MaxUint32 {
+		m := s.member
+		s.mu.Unlock()
+		s.end(m)
+		return errors.New("counter spent")
+	}
 	s.out++
 	counter := s.out
 	s.mu.Unlock()
 	_, err := s.conn.WriteToUDP(seal(s.aead, dirFromSFU, s.id, counter, b[:clear], b[clear:]), addr)
 	return err
+}
+
+// end drops a session whose counter has run out rather than reuse a nonce; the client has to join again.
+func (s *udpSession) end(m *member) {
+	if m != nil {
+		m.close()
+		s.hub.leave(m)
+	}
 }
 
 func (s *udpSession) joined() bool {
@@ -200,13 +225,16 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 		u.mu.Unlock()
 		return
 	}
-	moved := newest && s.addr != nil && !sameAddr(s.addr, addr)
-	if s.addr == nil {
-		s.addr = addr
+	if now.Sub(s.heard) > addrTTL {
+		s.addr = nil
+	}
+	home := sameAddr(s.addr, addr)
+	if home {
+		s.heard = now
 	}
 	m := s.member
 	s.mu.Unlock()
-	if moved && u.follow(s, addr, clear, secret, now) {
+	if !home && newest && u.follow(s, addr, clear, secret, now) {
 		return
 	}
 	if m == nil {
@@ -222,22 +250,28 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 	s.hub.forward(m, append(append([]byte{}, clear...), secret...), now)
 }
 
-// follow moves s to addr once addr answers: audio on a pong to the SFU's ping, which it reports so it goes no further,
+// follow points s at addr once addr answers: audio on a pong to the SFU's ping, which it reports so it goes no further,
 // and video, which has no ping, once the peer's audio session is at the same IP.
 func (u *udpListener) follow(s *udpSession, addr *net.UDPAddr, clear, secret []byte, now time.Time) bool {
 	if s.hub.kind.controls {
-		if u.audioAt(s.peerID, addr.IP) {
+		if u.audioAt(s.peerID, addr.IP, now) {
 			s.mu.Lock()
-			s.addr = addr
+			s.addr, s.heard = addr, now
 			s.mu.Unlock()
 		}
 		return false
 	}
 	s.mu.Lock()
-	if sameAddr(s.pending, addr) && isPong(clear, secret, s.nonce) {
-		s.addr, s.pending = addr, nil
-		s.mu.Unlock()
-		return true
+	if nonce, ok := pongNonce(clear, secret); ok && sameAddr(s.pending, addr) {
+		if nonce == s.nonce {
+			s.addr, s.heard, s.pending = addr, now, nil
+			s.mu.Unlock()
+			return true
+		}
+		// Pongs to other members' pings come from here too; past a few, the nonce is being guessed.
+		if s.guesses++; s.guesses >= maxGuesses {
+			s.pending = nil
+		}
 	}
 	if now.Sub(s.challenged) < challengeGap {
 		s.mu.Unlock()
@@ -245,25 +279,22 @@ func (u *udpListener) follow(s *udpSession, addr *net.UDPAddr, clear, secret []b
 	}
 	var n [4]byte
 	_, _ = rand.Read(n[:])
-	s.pending, s.nonce, s.challenged = addr, binary.BigEndian.Uint32(n[:]), now
+	s.pending, s.nonce, s.challenged, s.guesses = addr, binary.BigEndian.Uint32(n[:]), now, 0
 	nonce := s.nonce
 	s.mu.Unlock()
 	_ = s.sendTo(addr, ping(nonce))
 	return false
 }
 
-// audioAt is whether the peer's audio session sends to ip.
-func (u *udpListener) audioAt(peerID string, ip net.IP) bool {
+// audioAt is whether the peer's audio session is sent to at ip.
+func (u *udpListener) audioAt(peerID string, ip net.IP, now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for _, s := range u.sessions {
 		if s.peerID != peerID || s.hub != u.hub {
 			continue
 		}
-		s.mu.Lock()
-		at := s.addr
-		s.mu.Unlock()
-		if at != nil && at.IP.Equal(ip) {
+		if at := s.at(now); at != nil && at.IP.Equal(ip) {
 			return true
 		}
 	}
@@ -281,6 +312,9 @@ const (
 	probePing    = 1
 	probePong    = 2
 	challengeGap = 250 * time.Millisecond
+	maxGuesses   = 8
+	// The voice engine keeps alive every 2 s, so an address quiet this long has gone.
+	addrTTL = 30 * time.Second
 )
 
 func ping(nonce uint32) []byte {
@@ -291,7 +325,9 @@ func ping(nonce uint32) []byte {
 	return b
 }
 
-func isPong(clear, secret []byte, nonce uint32) bool {
-	return len(clear) == headerBytes && clear[1]&probeFlag != 0 && len(secret) == 7 && secret[0] == probePong &&
-		binary.BigEndian.Uint32(secret[1:]) == nonce
+func pongNonce(clear, secret []byte) (uint32, bool) {
+	if len(clear) != headerBytes || clear[1]&probeFlag == 0 || len(secret) != 7 || secret[0] != probePong {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(secret[1:]), true
 }
