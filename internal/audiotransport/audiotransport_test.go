@@ -278,3 +278,32 @@ func TestVideoHubGatesCameraAndScreenApart(t *testing.T) {
 		t.Fatal("with share_video alone, a share or a track-0x80 sound still went out")
 	}
 }
+
+// GRYT-2691: a sender's pings are capped at pingsPerSecond, and pongs don't eat into its audio.
+func TestProbesHaveTheirOwnBudgets(t *testing.T) {
+	h := newHub()
+	a, b := &fakeSession{}, &fakeSession{}
+	ma := h.join("room", "a", a, nil)
+	h.join("room", "b", b, nil)
+	probe := func(kind byte, n int) []byte {
+		p := packet(n)
+		p[1], p[headerBytes] = probeFlag, kind
+		return p
+	}
+	now := time.Now()
+	for i := 0; i < 2*pingsPerSecond; i++ {
+		h.forward(ma, probe(probePing, 5), now)
+	}
+	if len(b.got) != pingsPerSecond {
+		t.Fatalf("%d pings got through at once, want %d", len(b.got), pingsPerSecond)
+	}
+	for i := 0; i < pongsPerSecond; i++ {
+		h.forward(ma, probe(probePong, 7), now)
+	}
+	for i := 0; i < rateBurst; i++ {
+		h.forward(ma, packet(20), now)
+	}
+	if len(b.got) != pingsPerSecond+pongsPerSecond+rateBurst {
+		t.Fatalf("got %d, so pongs took from the audio budget or were capped too soon", len(b.got))
+	}
+}
