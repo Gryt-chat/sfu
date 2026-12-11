@@ -241,12 +241,16 @@ func TestVideoHubWithholdsAsTheRoomSays(t *testing.T) {
 	a, hider, deaf := &fakeSession{}, &fakeSession{}, &fakeSession{}
 	ma := h.join("room", "a", a, nil)
 	mh := h.join("room", "hider", hider, nil)
-	h.join("room", "deaf", deaf, nil)
+	md := h.join("room", "deaf", deaf, nil)
 	now := time.Now()
 	h.forward(ma, pieceOfFrame(1, 7, 0, 1), now)
 	h.forward(ma, pieceOfFrame(0x81, 7, 0, 1), now)
 	if len(hider.got) != 0 || len(deaf.got) != 1 || deaf.got[0][senderBytes+2] != 1 {
 		t.Fatalf("hider got %d, deaf got %d, want 0 and the screen alone", len(hider.got), len(deaf.got))
+	}
+	h.forward(md, resendRequest(ma.id, 0x81, [2]uint16{7, 0}), now)
+	if len(deaf.got) != 1 {
+		t.Fatal("a resend gave a deafened viewer the share's sound")
 	}
 	mh.resendCredit = resendCreditMax
 	h.forward(mh, resendRequest(ma.id, 1, [2]uint16{7, 0}), now)
@@ -265,5 +269,19 @@ func TestAudioHubWithholdsFromTheDeafened(t *testing.T) {
 	h.forward(ma, packet(20), time.Now())
 	if len(b.got) != 1 || len(deaf.got) != 0 {
 		t.Fatal("a deafened member heard audio, or someone else didn't")
+	}
+}
+
+// What a viewer may get back is saved up to resendCreditMax, however much it was sent.
+func TestResendCreditStopsAtItsCap(t *testing.T) {
+	h := newVideoHub()
+	ma := h.join("room", "a", &fakeSession{}, nil)
+	mb := h.join("room", "b", &fakeSession{}, nil)
+	now := time.Now()
+	for i := 0; i < 2*resendCreditMax/maxPieceBytes; i++ {
+		h.forward(ma, videoPacket(0, 1, maxPieceBytes), now)
+	}
+	if mb.resendCredit != resendCreditMax {
+		t.Fatalf("credit %d, want the cap %d", mb.resendCredit, resendCreditMax)
 	}
 }

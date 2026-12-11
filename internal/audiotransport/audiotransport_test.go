@@ -271,9 +271,10 @@ func TestVideoHubGatesCameraAndScreenApart(t *testing.T) {
 	if len(b.got) != 2 {
 		t.Fatalf("a share with share_screen reached %d of 2", len(b.got))
 	}
-	may[auth.CapShareScreen] = false
+	may = map[string]bool{auth.CapShareVideo: true}
 	s.video.forward(ma, pieceOfFrame(1, 2, 0, 1), time.Now())
+	s.video.forward(ma, pieceOfFrame(0x80, 2, 0, 1), time.Now())
 	if len(b.got) != 2 {
-		t.Fatal("share_screen taken away, but the share still went out")
+		t.Fatal("with share_video alone, a share or a track-0x80 sound still went out")
 	}
 }
