@@ -350,22 +350,77 @@ func TestUDPSendsOnlyAPingToAnAddressThatHasntAnswered(t *testing.T) {
 	answer(t, cb, sfu, aeadB, ob.Session, fromB+1)
 }
 
-// Pongs with the wrong nonce use up the challenge, so the nonce can't be guessed at the packet rate.
-func TestPongGuessesAreLimitedPerChallenge(t *testing.T) {
+// Checking pongs costs a token each, so the nonce can't be guessed at the packet rate.
+func TestPongGuessesAreRateLimited(t *testing.T) {
 	u := &udpListener{hub: newHub(), sessions: map[uint32]*udpSession{}}
 	at := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 5}
-	s := &udpSession{hub: u.hub, pending: at, nonce: 7, challenged: time.Now()}
+	now := time.Now()
+	s := &udpSession{hub: u.hub, pending: at, nonces: []uint32{7}, challenged: now}
 	pong := func(nonce byte) ([]byte, []byte) {
 		clear := packet(0)
 		clear[1] = probeFlag
 		return clear, []byte{probePong, 0, 0, 0, nonce, 0, 0}
 	}
-	for i := 0; i < maxGuesses; i++ {
+	for i := 0; i < guessRate; i++ {
 		clear, secret := pong(byte(100 + i))
-		u.follow(s, at, clear, secret, time.Now())
+		u.follow(s, at, clear, secret, now)
 	}
 	clear, secret := pong(7)
-	if u.follow(s, at, clear, secret, time.Now()) || s.addr != nil {
-		t.Fatal("the right nonce still counted after the guesses ran out")
+	if u.follow(s, at, clear, secret, now) || s.addr != nil {
+		t.Fatal("a pong was checked past the guess budget")
+	}
+	if !u.follow(s, at, clear, secret, now.Add(time.Second/guessRate)) || s.addr != at {
+		t.Fatal("the right pong didn't count once the budget refilled")
+	}
+}
+
+// GRYT-2691: a pong slower than challengeGap, or one to a nonce a few challenges back, still proves the address.
+func TestUDPPongCountsAfterARechallenge(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	o, _ := u.offer("a", "room", time.Now())
+	c, _, key := dialOffer(t, o)
+	aead, _ := chacha20poly1305.New(key)
+	u.mu.Lock()
+	s := u.sessions[o.Session]
+	u.mu.Unlock()
+	at := c.LocalAddr().(*net.UDPAddr)
+	var r replay
+	pinged := func() []byte {
+		buf := make([]byte, 2048)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("no ping: %v", err)
+		}
+		_, secret, _ := open(aead, dirFromSFU, buf[:n], senderBytes+headerBytes, &r)
+		return secret[1:5]
+	}
+	pongTo := func(nonce []byte) ([]byte, []byte) {
+		clear := packet(0)
+		clear[1] = probeFlag
+		return clear, append([]byte{probePong}, append(append([]byte{}, nonce...), 0, 0)...)
+	}
+	start := time.Now()
+	audio := packet(20)
+	u.follow(s, at, audio[:headerBytes], audio[headerBytes:], start)
+	first := pinged()
+	u.follow(s, at, audio[:headerBytes], audio[headerBytes:], start.Add(300*time.Millisecond))
+	if again := pinged(); !bytes.Equal(again, first) {
+		t.Fatal("a re-challenge inside challengeLife changed the nonce")
+	}
+	for i := 1; i < keptNonces; i++ {
+		u.follow(s, at, audio[:headerBytes], audio[headerBytes:], start.Add(time.Duration(i)*challengeLife))
+		if bytes.Equal(pinged(), first) {
+			t.Fatal("the nonce outlived challengeLife")
+		}
+	}
+	clear, secret := pongTo(first)
+	if !u.follow(s, at, clear, secret, start.Add(time.Duration(keptNonces)*challengeLife)) || s.at(start.Add(time.Duration(keptNonces)*challengeLife)) == nil {
+		t.Fatal("a pong to the oldest kept nonce didn't prove the address")
 	}
 }
