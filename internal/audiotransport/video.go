@@ -15,7 +15,9 @@ const (
 	controlLayers   = 3
 	maxResend       = 32
 	layersAll       = 0xff
-	layersNone      = 0xfe
+	// A share's sound rides its screen track with this bit set.
+	audioTrack = 0x80
+	layersNone = 0xfe
 	// One keyframe request per sender and track gets through in this long, however many viewers ask.
 	keyframeGap = 300 * time.Millisecond
 	// Pieces kept per sender for resends, about a second of a busy screen share.
@@ -83,22 +85,9 @@ func validControl(b []byte) bool {
 	return false
 }
 
-// control answers a viewer's request. Called with h.mu held; returns what to send once it's released.
-func (h *hub) control(m *member, b []byte, now time.Time) []func() {
-	if !validControl(b) {
-		h.dropped.malformed++
-		return nil
-	}
-	senderID := binary.BigEndian.Uint32(b[4:])
-	var sender *member
-	for _, o := range h.rooms[m.roomID] {
-		if o.id == senderID && o != m {
-			sender = o
-		}
-	}
-	if sender == nil {
-		return nil
-	}
+// control answers a valid request about sender. Called with h.mu held; returns what to send once it's released.
+func (h *hub) control(m, sender *member, b []byte, now time.Time) []func() {
+	senderID := sender.id
 	track := b[2]
 	if b[1] == controlLayers {
 		m.setLayers(senderID, track, b[8])

@@ -68,3 +68,25 @@ func TestHiddenPeersForAMissingRoomIsAnError(t *testing.T) {
 		t.Fatalf("a missing room hides %v", got)
 	}
 }
+
+// GRYT-2691: the own transport's fan-out asks the same deafen and block state.
+func TestWithheldIsDeafenForAudioAndBlocksForEverything(t *testing.T) {
+	m := NewManager(false)
+	roomID, _ := addRoom(m, "group", "c-alice", "c-bob", "c-mallory")
+	room, _ := m.GetRoom(roomID)
+	for clientID, userID := range map[string]string{"c-alice": "alice", "c-bob": "bob", "c-mallory": "mallory"} {
+		room.UserIDs[clientID] = userID
+	}
+	_ = m.SetHiddenPeers(roomID, "alice", []string{"mallory"})
+	_ = m.SetUserDeafened(roomID, "bob", true)
+
+	if !m.Withheld(roomID, "c-alice", "c-mallory", false) || m.Withheld(roomID, "c-alice", "c-bob", true) {
+		t.Fatal("Alice's block list was applied wrong")
+	}
+	if !m.Withheld(roomID, "c-bob", "c-alice", true) || m.Withheld(roomID, "c-bob", "c-alice", false) {
+		t.Fatal("deafened Bob should miss audio and still get video")
+	}
+	if m.Withheld("nope", "c-alice", "c-mallory", true) {
+		t.Fatal("a missing room withheld something")
+	}
+}

@@ -670,6 +670,26 @@ func (m *Manager) SetHiddenPeers(roomID, userID string, hidden []string) error {
 	return nil
 }
 
+// Withheld is whether clientID mustn't get fromClientID's media: a hidden user's, or any audio while deafened.
+func (m *Manager) Withheld(roomID, clientID, fromClientID string, audio bool) bool {
+	m.mutex.RLock()
+	room, exists := m.rooms[roomID]
+	m.mutex.RUnlock()
+	if !exists {
+		return false
+	}
+
+	room.mutex.RLock()
+	defer room.mutex.RUnlock()
+
+	userID := room.UserIDs[clientID]
+	if audio && room.DeafenedUsers[userID] {
+		return true
+	}
+	from, ok := room.UserIDs[fromClientID]
+	return ok && room.HiddenPeers[userID][from]
+}
+
 // HiddenSendersFor returns the peer connections whose tracks the peer clientID must not get.
 func (m *Manager) HiddenSendersFor(roomID, clientID string) map[*webrtc.PeerConnection]bool {
 	m.mutex.RLock()

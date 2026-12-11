@@ -44,6 +44,8 @@ type hub struct {
 	changed func(roomID string)
 	// allowed gates a member's valid datagram on its live claims; nil lets everyone through.
 	allowed func(peerID string, b []byte) bool
+	// withheld is whether to mustn't get from's media in a room: hidden, or deafened for audio. Nil withholds nothing.
+	withheld func(roomID, to, from string, audio bool) bool
 	// Counters, for metrics and tests.
 	dropped struct{ malformed, rate, refused uint64 }
 }
@@ -92,6 +94,10 @@ func (h *hub) leave(m *member) {
 	}
 }
 
+func (h *hub) withholds(to, from *member, audio bool) bool {
+	return h.withheld != nil && h.withheld(from.roomID, to.peerID, from.peerID, audio)
+}
+
 func (h *hub) notify(roomID string) {
 	if h.changed != nil {
 		h.changed(roomID)
@@ -127,22 +133,14 @@ func (h *hub) drop(peerID string) {
 	}
 }
 
-// forward sends one datagram from m to everyone else in its room, or drops it.
+// forward sends one datagram from m to everyone else in its room, or drops it. The room manager is asked who is
+// withheld outside h.mu, so its locks never nest inside the hub's.
 func (h *hub) forward(m *member, b []byte, now time.Time) {
-	h.mu.Lock()
 	if h.kind.controls && len(b) > 0 && b[0] == controlVersion {
-		if !m.controls.allowAt(now, controlRatePerSecond, controlRateBurst) {
-			h.dropped.rate++
-			h.mu.Unlock()
-			return
-		}
-		sends := h.control(m, b, now)
-		h.mu.Unlock()
-		for _, send := range sends {
-			send()
-		}
+		h.request(m, b, now)
 		return
 	}
+	h.mu.Lock()
 	if !h.kind.valid(b) {
 		h.dropped.malformed++
 		h.mu.Unlock()
@@ -172,16 +170,59 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 			m.video = newVideoMember()
 		}
 		m.video.keep(pieceOf(b), out)
+	}
+	h.mu.Unlock()
+	audio := !h.kind.controls || b[2]&audioTrack != 0
+	kept := others[:0]
+	for _, o := range others {
+		if !h.withholds(o, m, audio) {
+			kept = append(kept, o)
+		}
+	}
+	others = kept
+	if h.kind.controls {
+		h.mu.Lock()
 		for _, o := range others {
 			o.resendCredit = min(o.resendCredit+len(out), resendCreditMax)
 		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
 	bytes := metrics.ForRoom(m.roomID)
 	bytes.In.Add(float64(len(b)))
 	bytes.Out.Add(float64(len(out) * len(others)))
 	for _, o := range others {
 		// A full or closed session loses this packet; neither audio nor video waits.
 		_ = o.out.SendDatagram(out)
+	}
+}
+
+// request answers a viewer's control datagram about one sender, unless the viewer mustn't get that sender's track.
+func (h *hub) request(m *member, b []byte, now time.Time) {
+	h.mu.Lock()
+	if !m.controls.allowAt(now, controlRatePerSecond, controlRateBurst) {
+		h.dropped.rate++
+		h.mu.Unlock()
+		return
+	}
+	if !validControl(b) {
+		h.dropped.malformed++
+		h.mu.Unlock()
+		return
+	}
+	var sender *member
+	for _, o := range h.rooms[m.roomID] {
+		if o.id == binary.BigEndian.Uint32(b[4:]) && o != m {
+			sender = o
+		}
+	}
+	h.mu.Unlock()
+	if sender == nil || h.withholds(m, sender, b[2]&audioTrack != 0) {
+		return
+	}
+	h.mu.Lock()
+	sends := h.control(m, sender, b, now)
+	h.mu.Unlock()
+	for _, send := range sends {
+		send()
 	}
 }
