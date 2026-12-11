@@ -21,6 +21,10 @@ type member struct {
 	out    datagramSender
 	close  func()
 	rate   bucket
+	// controls is a viewer's own budget for requests, apart from what it sends.
+	controls bucket
+	// resendCredit is the bytes of resends this viewer may still get: what it was sent, up to resendCreditMax.
+	resendCredit int
 	// video is a video sender's kept pieces, made on its first piece or first request about it.
 	video *videoMember
 	// wants is the top temporal layer this viewer takes, by sender id and track. No entry means all of them.
@@ -127,7 +131,7 @@ func (h *hub) drop(peerID string) {
 func (h *hub) forward(m *member, b []byte, now time.Time) {
 	h.mu.Lock()
 	if h.kind.controls && len(b) > 0 && b[0] == controlVersion {
-		if !m.rate.allowAt(now, h.kind.rate, h.kind.burst) {
+		if !m.controls.allowAt(now, controlRatePerSecond, controlRateBurst) {
 			h.dropped.rate++
 			h.mu.Unlock()
 			return
@@ -168,6 +172,9 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 			m.video = newVideoMember()
 		}
 		m.video.keep(pieceOf(b), out)
+		for _, o := range others {
+			o.resendCredit = min(o.resendCredit+len(out), resendCreditMax)
+		}
 	}
 	h.mu.Unlock()
 	bytes := metrics.ForRoom(m.roomID)

@@ -200,3 +200,36 @@ func TestViewersGetOnlyTheLayersTheyAskFor(t *testing.T) {
 		t.Fatal("B's wants outlived the sender")
 	}
 }
+
+// GRYT-2691: resends to a viewer add up to no more bytes than it was sent, and requests have their own rate.
+func TestResendsAreBudgetedByWhatTheViewerWasSent(t *testing.T) {
+	h := newVideoHub()
+	a, b := &fakeSession{}, &fakeSession{}
+	ma := h.join("room", "a", a, nil)
+	mb := h.join("room", "b", b, nil)
+	now := time.Now()
+	for piece := uint16(0); piece < 3; piece++ {
+		h.forward(ma, pieceOfFrame(1, 7, piece, 3), now)
+	}
+	all := resendRequest(ma.id, 1, [2]uint16{7, 0}, [2]uint16{7, 1}, [2]uint16{7, 2})
+	h.forward(mb, all, now)
+	h.forward(mb, all, now)
+	if len(b.got) != 6 {
+		t.Fatalf("B got %d packets, want 3 pieces and 3 resends, then nothing past its budget", len(b.got))
+	}
+	h.forward(ma, pieceOfFrame(1, 8, 0, 1), now)
+	h.forward(mb, resendRequest(ma.id, 1, [2]uint16{7, 0}), now)
+	if len(b.got) != 8 {
+		t.Fatal("a new piece didn't earn the viewer another resend")
+	}
+
+	for i := 0; i < controlRateBurst; i++ {
+		h.forward(mb, layersRequest(ma.id, 1, 0), now)
+	}
+	dropped := h.dropped.rate
+	h.forward(mb, layersRequest(ma.id, 1, 0), now)
+	h.forward(mb, pieceOfFrame(1, 9, 0, 1), now)
+	if h.dropped.rate != dropped+1 || len(a.got) != 1 {
+		t.Fatal("requests past their rate went through, or took the viewer's own sending with them")
+	}
+}

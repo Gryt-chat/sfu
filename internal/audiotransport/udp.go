@@ -42,20 +42,33 @@ type udpSession struct {
 	addr   *net.UDPAddr
 	out    uint32
 	member *member
+	// pending is a new address the session's newest packet came from, waiting for a pong to nonce.
+	pending    *net.UDPAddr
+	nonce      uint32
+	challenged time.Time
 }
 
 // SendDatagram seals a forwarded packet (sender id, header, Opus) for this receiver and sends it to the address its
-// own last genuine packet came from, so a phone that changes network is followed.
+// first packet came from, or the last one that answered a challenge, so a phone that changes network is followed.
 func (s *udpSession) SendDatagram(b []byte) error {
 	s.mu.Lock()
 	addr := s.addr
+	s.mu.Unlock()
+	if addr == nil {
+		return errors.New("no address yet")
+	}
+	return s.sendTo(addr, b)
+}
+
+func (s *udpSession) sendTo(addr *net.UDPAddr, b []byte) error {
+	clear := senderBytes + s.header
+	if len(b) < clear {
+		return errors.New("short datagram")
+	}
+	s.mu.Lock()
 	s.out++
 	counter := s.out
 	s.mu.Unlock()
-	clear := senderBytes + s.header
-	if addr == nil || len(b) < clear {
-		return errors.New("no address yet")
-	}
 	_, err := s.conn.WriteToUDP(seal(s.aead, dirFromSFU, s.id, counter, b[:clear], b[clear:]), addr)
 	return err
 }
@@ -178,6 +191,7 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 		return
 	}
 	s.mu.Lock()
+	newest := !s.in.started || binary.BigEndian.Uint32(b[4:]) > s.in.top
 	clear, secret, ok := open(s.aead, dirToSFU, b, s.header, &s.in)
 	if !ok {
 		s.mu.Unlock()
@@ -186,9 +200,15 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 		u.mu.Unlock()
 		return
 	}
-	s.addr = addr
+	moved := newest && s.addr != nil && !sameAddr(s.addr, addr)
+	if s.addr == nil {
+		s.addr = addr
+	}
 	m := s.member
 	s.mu.Unlock()
+	if moved && u.follow(s, addr, clear, secret, now) {
+		return
+	}
 	if m == nil {
 		m = s.hub.join(s.roomID, s.peerID, s, func() {
 			u.mu.Lock()
@@ -200,4 +220,78 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 		s.mu.Unlock()
 	}
 	s.hub.forward(m, append(append([]byte{}, clear...), secret...), now)
+}
+
+// follow moves s to addr once addr answers: audio on a pong to the SFU's ping, which it reports so it goes no further,
+// and video, which has no ping, once the peer's audio session is at the same IP.
+func (u *udpListener) follow(s *udpSession, addr *net.UDPAddr, clear, secret []byte, now time.Time) bool {
+	if s.hub.kind.controls {
+		if u.audioAt(s.peerID, addr.IP) {
+			s.mu.Lock()
+			s.addr = addr
+			s.mu.Unlock()
+		}
+		return false
+	}
+	s.mu.Lock()
+	if sameAddr(s.pending, addr) && isPong(clear, secret, s.nonce) {
+		s.addr, s.pending = addr, nil
+		s.mu.Unlock()
+		return true
+	}
+	if now.Sub(s.challenged) < challengeGap {
+		s.mu.Unlock()
+		return false
+	}
+	var n [4]byte
+	_, _ = rand.Read(n[:])
+	s.pending, s.nonce, s.challenged = addr, binary.BigEndian.Uint32(n[:]), now
+	nonce := s.nonce
+	s.mu.Unlock()
+	_ = s.sendTo(addr, ping(nonce))
+	return false
+}
+
+// audioAt is whether the peer's audio session sends to ip.
+func (u *udpListener) audioAt(peerID string, ip net.IP) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, s := range u.sessions {
+		if s.peerID != peerID || s.hub != u.hub {
+			continue
+		}
+		s.mu.Lock()
+		at := s.addr
+		s.mu.Unlock()
+		if at != nil && at.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameAddr(a, b *net.UDPAddr) bool {
+	return a != nil && b != nil && a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
+// The voice engine's round-trip probe (@gryt/voice native/core/engine.c): flag 2 on the header, then ping 1 and a
+// nonce, or pong 2, the nonce and a u16 hold time. The engine answers a ping from anyone, sender id 0 included.
+const (
+	probeFlag    = 2
+	probePing    = 1
+	probePong    = 2
+	challengeGap = 250 * time.Millisecond
+)
+
+func ping(nonce uint32) []byte {
+	b := make([]byte, senderBytes+headerBytes+5)
+	b[senderBytes], b[senderBytes+1] = packetVersion, probeFlag
+	b[senderBytes+headerBytes] = probePing
+	binary.BigEndian.PutUint32(b[senderBytes+headerBytes+1:], nonce)
+	return b
+}
+
+func isPong(clear, secret []byte, nonce uint32) bool {
+	return len(clear) == headerBytes && clear[1]&probeFlag != 0 && len(secret) == 7 && secret[0] == probePong &&
+		binary.BigEndian.Uint32(secret[1:]) == nonce
 }
