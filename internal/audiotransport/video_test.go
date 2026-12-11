@@ -105,11 +105,17 @@ func TestUDPVideoReachesVideoSessionsOnly(t *testing.T) {
 	aeadB, _ := chacha20poly1305.New(keyB)
 	aeadC, _ := chacha20poly1305.New(keyC)
 
+	// B's video goes where B's audio has answered a ping, at the same IP.
+	obAudio, _ := u.offer("b", "room", time.Now())
+	cbAudio, _, keyBAudio := dialOffer(t, obAudio)
+	aeadBAudio, _ := chacha20poly1305.New(keyBAudio)
+	audio := packet(20)
+	_, _ = cbAudio.WriteToUDP(seal(aeadBAudio, dirToSFU, obAudio.Session, 1, audio[:headerBytes], audio[headerBytes:]), sfu)
+	answer(t, cbAudio, sfu, aeadBAudio, obAudio.Session, 2)
 	hello := videoPacket(0, 1, 4)
 	_, _ = cb.WriteToUDP(seal(aeadB, dirToSFU, ob.Session, 1, hello[:videoHeaderBytes], hello[videoHeaderBytes:]), sfu)
-	audio := packet(20)
 	_, _ = cc.WriteToUDP(seal(aeadC, dirToSFU, oc.Session, 1, audio[:headerBytes], audio[headerBytes:]), sfu)
-	time.Sleep(50 * time.Millisecond)
+	answer(t, cc, sfu, aeadC, oc.Session, 2)
 
 	_, _ = ca.WriteToUDP(seal(aeadA, dirToSFU, oa.Session, 1, audio[:videoHeaderBytes], audio[videoHeaderBytes:]), sfu)
 	pkt := videoPacket(2, 5, maxPieceBytes)
