@@ -424,3 +424,72 @@ func TestUDPPongCountsAfterARechallenge(t *testing.T) {
 		t.Fatal("a pong to the oldest kept nonce didn't prove the address")
 	}
 }
+
+// challengeRig is a session on a real socket with follow driven by hand, and a way to read the ping a client got.
+func challengeRig(t *testing.T) (*udpListener, *udpSession, func() *net.UDPConn, func(c *net.UDPConn) []byte) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	o, _ := u.offer("a", "room", time.Now())
+	key, _ := base64.StdEncoding.DecodeString(o.Key)
+	aead, _ := chacha20poly1305.New(key)
+	s := u.sessions[o.Session]
+	client := func() *net.UDPConn { c, _, _ := dialOffer(t, o); return c }
+	var r replay
+	pinged := func(c *net.UDPConn) []byte {
+		buf := make([]byte, 2048)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("no ping: %v", err)
+		}
+		_, secret, _ := open(aead, dirFromSFU, buf[:n], senderBytes+headerBytes, &r)
+		return secret[1:5]
+	}
+	return u, s, client, pinged
+}
+
+func pongFor(nonce []byte) ([]byte, []byte) {
+	clear := packet(0)
+	clear[1] = probeFlag
+	return clear, append([]byte{probePong}, append(append([]byte{}, nonce...), 0, 0)...)
+}
+
+// GRYT-2691: a nonce sent to one address proves nothing when its pong comes from another.
+func TestPongFromAnotherAddressDoesntProveIt(t *testing.T) {
+	u, s, client, pinged := challengeRig(t)
+	mine, victim := client(), client()
+	a, b := mine.LocalAddr().(*net.UDPAddr), victim.LocalAddr().(*net.UDPAddr)
+	audio := packet(20)
+	now := time.Now()
+	u.follow(s, a, audio[:headerBytes], audio[headerBytes:], now)
+	nonce := pinged(mine)
+	u.follow(s, b, audio[:headerBytes], audio[headerBytes:], now.Add(challengeGap))
+	pinged(victim)
+	clear, secret := pongFor(nonce)
+	if u.follow(s, b, clear, secret, now.Add(challengeGap+time.Millisecond)) || s.at(now.Add(challengeGap)) != nil {
+		t.Fatal("a pong to the nonce sent to one address proved another")
+	}
+}
+
+// A pong to the third-newest nonce sent to the address still proves it.
+func TestPongToAnOlderNonceProvesTheAddress(t *testing.T) {
+	u, s, client, pinged := challengeRig(t)
+	c := client()
+	at := c.LocalAddr().(*net.UDPAddr)
+	audio := packet(20)
+	now := time.Now()
+	var sent [][]byte
+	for i := 0; i < 3; i++ {
+		u.follow(s, at, audio[:headerBytes], audio[headerBytes:], now.Add(time.Duration(i)*challengeLife))
+		sent = append(sent, pinged(c))
+	}
+	clear, secret := pongFor(sent[0])
+	if !u.follow(s, at, clear, secret, now.Add(3*challengeLife)) {
+		t.Fatal("a pong to the third-newest nonce didn't count")
+	}
+}
