@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -227,5 +228,42 @@ func TestUDPVideoFollowsTheAudioSessionsAddress(t *testing.T) {
 	u.follow(video, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 9}, nil, nil, time.Now())
 	if video.addr.Port != 9 {
 		t.Fatal("video didn't follow to its audio's IP")
+	}
+}
+
+// GRYT-2691: the last counter is used once, then the session ends rather than seal under a counter again.
+func TestUDPSessionEndsBeforeItsCounterWraps(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	go func() { _ = u.serve() }()
+	o, _ := u.offer("a", "room", time.Now())
+	c, sfu, key := dialOffer(t, o)
+	aead, _ := chacha20poly1305.New(key)
+	p := packet(10)
+	_, _ = c.WriteToUDP(seal(aead, dirToSFU, o.Session, 1, p[:headerBytes], p[headerBytes:]), sfu)
+	time.Sleep(50 * time.Millisecond)
+
+	u.mu.Lock()
+	s := u.sessions[o.Session]
+	u.mu.Unlock()
+	s.mu.Lock()
+	s.out = math.MaxUint32 - 1
+	s.mu.Unlock()
+	out := append(make([]byte, senderBytes), packet(10)...)
+	if err := s.SendDatagram(out); err != nil {
+		t.Fatalf("the last counter was refused: %v", err)
+	}
+	if err := s.SendDatagram(out); err == nil {
+		t.Fatal("sent past the last counter")
+	}
+	u.mu.Lock()
+	_, still := u.sessions[o.Session]
+	u.mu.Unlock()
+	if still || len(u.hub.senders("room")) != 0 {
+		t.Fatal("the spent session is still in the hub")
 	}
 }

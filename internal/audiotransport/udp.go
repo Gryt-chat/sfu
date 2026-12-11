@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"strconv"
 	"sync"
@@ -66,11 +67,25 @@ func (s *udpSession) sendTo(addr *net.UDPAddr, b []byte) error {
 		return errors.New("short datagram")
 	}
 	s.mu.Lock()
+	if s.out == math.MaxUint32 {
+		m := s.member
+		s.mu.Unlock()
+		s.end(m)
+		return errors.New("counter spent")
+	}
 	s.out++
 	counter := s.out
 	s.mu.Unlock()
 	_, err := s.conn.WriteToUDP(seal(s.aead, dirFromSFU, s.id, counter, b[:clear], b[clear:]), addr)
 	return err
+}
+
+// end drops a session whose counter has run out rather than reuse a nonce; the client has to join again.
+func (s *udpSession) end(m *member) {
+	if m != nil {
+		m.close()
+		s.hub.leave(m)
+	}
 }
 
 func (s *udpSession) joined() bool {
