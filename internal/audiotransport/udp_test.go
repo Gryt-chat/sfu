@@ -146,3 +146,86 @@ func TestUDPForwardsSealedForEachReceiver(t *testing.T) {
 		t.Fatal("a dropped peer's packet still reached B")
 	}
 }
+
+// GRYT-2691: a session moves to a new address only once a pong to the SFU's ping comes back from it, and a late
+// packet from somewhere else doesn't start a move.
+func TestUDPSessionMovesOnlyAfterAPong(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	go func() { _ = u.serve() }()
+	oa, _ := u.offer("a", "room", time.Now())
+	ob, _ := u.offer("b", "room", time.Now())
+	ca, sfu, keyA := dialOffer(t, oa)
+	old, _, keyB := dialOffer(t, ob)
+	moved, _, _ := dialOffer(t, ob)
+	late, _, _ := dialOffer(t, ob)
+	aeadA, _ := chacha20poly1305.New(keyA)
+	aeadB, _ := chacha20poly1305.New(keyB)
+	sendB := func(c *net.UDPConn, counter uint32, p []byte) {
+		_, _ = c.WriteToUDP(seal(aeadB, dirToSFU, ob.Session, counter, p[:headerBytes], p[headerBytes:]), sfu)
+		time.Sleep(30 * time.Millisecond)
+	}
+	var fromA uint32
+	speak := func() {
+		fromA++
+		p := packet(20)
+		_, _ = ca.WriteToUDP(seal(aeadA, dirToSFU, oa.Session, fromA, p[:headerBytes], p[headerBytes:]), sfu)
+	}
+	var r replay
+	heard := func(c *net.UDPConn) []byte {
+		buf := make([]byte, 2048)
+		_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			return nil
+		}
+		clear, secret, ok := open(aeadB, dirFromSFU, buf[:n], senderBytes+headerBytes, &r)
+		if !ok {
+			t.Fatal("B couldn't open what the SFU sent")
+		}
+		return append(append([]byte{}, clear...), secret...)
+	}
+
+	sendB(old, 5, packet(10))
+	sendB(late, 3, packet(10))
+	if heard(late) != nil {
+		t.Fatal("a late packet from a new address was answered")
+	}
+	sendB(moved, 6, packet(10))
+	challenge := heard(moved)
+	if challenge == nil || binary.BigEndian.Uint32(challenge) != 0 || challenge[senderBytes+1]&probeFlag == 0 {
+		t.Fatalf("no ping at the new address: %x", challenge)
+	}
+	speak()
+	if heard(old) == nil || heard(moved) != nil {
+		t.Fatal("B moved before it answered the ping")
+	}
+	pong := append(packet(0), probePong, 0, 0, 0, 0, 0, 0)
+	pong[1] = probeFlag
+	copy(pong[headerBytes+1:], challenge[senderBytes+headerBytes+1:senderBytes+headerBytes+5])
+	sendB(moved, 7, pong)
+	speak()
+	if heard(moved) == nil || heard(old) != nil {
+		t.Fatal("B answered the ping but A's audio didn't follow it")
+	}
+}
+
+// A video session has no ping to answer, so it only follows its peer to the IP the audio session is at.
+func TestUDPVideoFollowsTheAudioSessionsAddress(t *testing.T) {
+	u := &udpListener{hub: newHub(), video: newVideoHub(), sessions: map[uint32]*udpSession{}}
+	audio := &udpSession{peerID: "a", hub: u.hub, addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 5}}
+	video := &udpSession{peerID: "a", hub: u.video, addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 6}}
+	u.sessions[1], u.sessions[2] = audio, video
+	u.follow(video, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 7}, nil, nil, time.Now())
+	if !video.addr.IP.Equal(net.IPv4(10, 0, 0, 2)) {
+		t.Fatal("video followed to an IP its audio isn't at")
+	}
+	u.follow(video, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 9}, nil, nil, time.Now())
+	if video.addr.Port != 9 {
+		t.Fatal("video didn't follow to its audio's IP")
+	}
+}

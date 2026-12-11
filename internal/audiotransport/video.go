@@ -20,6 +20,10 @@ const (
 	keyframeGap = 300 * time.Millisecond
 	// Pieces kept per sender for resends, about a second of a busy screen share.
 	resendKeep = 4096
+	// A viewer gets back at most the bytes it was sent, and no more than about 900 pieces of that saved up.
+	resendCreditMax      = 1 << 20
+	controlRatePerSecond = 500
+	controlRateBurst     = 50
 )
 
 type pieceKey struct {
@@ -119,7 +123,8 @@ func (h *hub) control(m *member, b []byte, now time.Time) []func() {
 	for i := 0; i < int(b[3]); i++ {
 		at := controlBytes + 4*i
 		key := pieceKey{track: track, frame: binary.BigEndian.Uint16(b[at:]), piece: binary.BigEndian.Uint16(b[at+2:])}
-		if out := sender.video.find(key); out != nil {
+		if out := sender.video.find(key); out != nil && len(out) <= m.resendCredit {
+			m.resendCredit -= len(out)
 			sends = append(sends, func() { _ = to.SendDatagram(out) })
 		}
 	}
