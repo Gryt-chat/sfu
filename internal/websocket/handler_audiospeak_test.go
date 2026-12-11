@@ -28,3 +28,21 @@ func TestOwnTransportSpeakFollowsLiveClaims(t *testing.T) {
 		t.Fatal("a peer with no claims was let through")
 	}
 }
+
+// GRYT-2691: the own transport's video asks the same claims as OnTrack's camera and screen gate.
+func TestOwnTransportShareFollowsLiveClaims(t *testing.T) {
+	var peers livePeers
+	live := auth.NewLive(claimsOf(auth.CapVideoChecked, auth.CapShareScreen))
+	peers.add("client-1", "room-1", "user-1", live)
+
+	if peers.mayShare("client-1", auth.CapShareVideo) || !peers.mayShare("client-1", auth.CapShareScreen) {
+		t.Fatal("a member with only share_screen was gated wrong")
+	}
+	peers.set("room-1", "user-1", everything)
+	if !peers.mayShare("client-1", auth.CapShareVideo) {
+		t.Fatal("share_video given, but the own transport still refuses the camera")
+	}
+	if peers.mayShare("nobody", auth.CapShareScreen) {
+		t.Fatal("a peer with no claims was let through")
+	}
+}

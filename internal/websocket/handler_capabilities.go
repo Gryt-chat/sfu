@@ -45,14 +45,25 @@ func (p *livePeers) userOf(clientID string) (string, bool) {
 
 // maySpeak is whether a connected peer's live claims hold `speak`; an unknown peer may not.
 func (p *livePeers) maySpeak(clientID string) bool {
+	claims, ok := p.claimsOf(clientID)
+	return ok && claims.Can(auth.CapSpeak)
+}
+
+// mayShare is OnTrack's video gate for the own transport: share_video or share_screen.
+func (p *livePeers) mayShare(clientID, capability string) bool {
+	claims, ok := p.claimsOf(clientID)
+	return ok && claims.MayShare(capability)
+}
+
+func (p *livePeers) claimsOf(clientID string) (auth.Claims, bool) {
 	p.mu.Lock()
 	peer, ok := p.peers[clientID]
 	p.mu.Unlock()
 	if !ok || peer.claims == nil {
-		return false
+		return auth.Claims{}, false
 	}
 	claims, _ := peer.claims.Snapshot()
-	return claims.Can(auth.CapSpeak)
+	return claims, true
 }
 
 // set gives every peer of this user in this room new claims, and says how many it found.
