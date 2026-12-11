@@ -123,6 +123,15 @@ func (s *Server) MayShare(fn func(peerID, capability string) bool) {
 	}
 }
 
+// Withhold keeps media from a member fn says mustn't get it, as the WebRTC path does with deafen and hidden peers.
+// audio is true for voice and a share's sound. Set it before serving.
+func (s *Server) Withhold(fn func(roomID, to, from string, audio bool) bool) {
+	s.hub.withheld = fn
+	if s.video != nil {
+		s.video.withheld = fn
+	}
+}
+
 // Senders is who sends on the transport in a room right now, by peer.
 func (s *Server) Senders(roomID string) map[string]uint32 { return s.hub.senders(roomID) }
 

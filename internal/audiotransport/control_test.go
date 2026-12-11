@@ -233,3 +233,37 @@ func TestResendsAreBudgetedByWhatTheViewerWasSent(t *testing.T) {
 		t.Fatal("requests past their rate went through, or took the viewer's own sending with them")
 	}
 }
+
+// GRYT-2691: the hub skips who mustn't get a sender, for pieces and resends, and a share's sound counts as audio.
+func TestVideoHubWithholdsAsTheRoomSays(t *testing.T) {
+	h := newVideoHub()
+	h.withheld = func(_, to, from string, audio bool) bool { return to == "hider" || (to == "deaf" && audio) }
+	a, hider, deaf := &fakeSession{}, &fakeSession{}, &fakeSession{}
+	ma := h.join("room", "a", a, nil)
+	mh := h.join("room", "hider", hider, nil)
+	h.join("room", "deaf", deaf, nil)
+	now := time.Now()
+	h.forward(ma, pieceOfFrame(1, 7, 0, 1), now)
+	h.forward(ma, pieceOfFrame(0x81, 7, 0, 1), now)
+	if len(hider.got) != 0 || len(deaf.got) != 1 || deaf.got[0][senderBytes+2] != 1 {
+		t.Fatalf("hider got %d, deaf got %d, want 0 and the screen alone", len(hider.got), len(deaf.got))
+	}
+	mh.resendCredit = resendCreditMax
+	h.forward(mh, resendRequest(ma.id, 1, [2]uint16{7, 0}), now)
+	if len(hider.got) != 0 {
+		t.Fatal("a resend got around the block")
+	}
+}
+
+func TestAudioHubWithholdsFromTheDeafened(t *testing.T) {
+	h := newHub()
+	h.withheld = func(_, to, _ string, audio bool) bool { return to == "deaf" && audio }
+	a, b, deaf := &fakeSession{}, &fakeSession{}, &fakeSession{}
+	ma := h.join("room", "a", a, nil)
+	h.join("room", "b", b, nil)
+	h.join("room", "deaf", deaf, nil)
+	h.forward(ma, packet(20), time.Now())
+	if len(b.got) != 1 || len(deaf.got) != 0 {
+		t.Fatal("a deafened member heard audio, or someone else didn't")
+	}
+}

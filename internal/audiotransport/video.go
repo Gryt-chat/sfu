@@ -15,7 +15,9 @@ const (
 	controlLayers   = 3
 	maxResend       = 32
 	layersAll       = 0xff
-	layersNone      = 0xfe
+	// A share's sound rides its screen track with this bit set.
+	audioTrack = 0x80
+	layersNone = 0xfe
 	// One keyframe request per sender and track gets through in this long, however many viewers ask.
 	keyframeGap = 300 * time.Millisecond
 	// Pieces kept per sender for resends, about a second of a busy screen share.
@@ -96,7 +98,7 @@ func (h *hub) control(m *member, b []byte, now time.Time) []func() {
 			sender = o
 		}
 	}
-	if sender == nil {
+	if sender == nil || h.withholds(m, sender, false) {
 		return nil
 	}
 	track := b[2]

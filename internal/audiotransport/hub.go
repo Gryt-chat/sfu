@@ -44,6 +44,8 @@ type hub struct {
 	changed func(roomID string)
 	// allowed gates a member's valid datagram on its live claims; nil lets everyone through.
 	allowed func(peerID string, b []byte) bool
+	// withheld is whether to mustn't get from's media in a room: hidden, or deafened for audio. Nil withholds nothing.
+	withheld func(roomID, to, from string, audio bool) bool
 	// Counters, for metrics and tests.
 	dropped struct{ malformed, rate, refused uint64 }
 }
@@ -90,6 +92,10 @@ func (h *hub) leave(m *member) {
 	if left {
 		h.notify(m.roomID)
 	}
+}
+
+func (h *hub) withholds(to, from *member, audio bool) bool {
+	return h.withheld != nil && h.withheld(from.roomID, to.peerID, from.peerID, audio)
 }
 
 func (h *hub) notify(roomID string) {
@@ -158,9 +164,10 @@ func (h *hub) forward(m *member, b []byte, now time.Time) {
 		h.mu.Unlock()
 		return
 	}
+	audio := !h.kind.controls || b[2]&audioTrack != 0
 	others := make([]*member, 0, len(h.rooms[m.roomID]))
 	for _, o := range h.rooms[m.roomID] {
-		if o != m && !(o.virtual && m.virtual) && (!h.kind.controls || o.wantsPiece(m.id, b)) {
+		if o != m && !(o.virtual && m.virtual) && (!h.kind.controls || o.wantsPiece(m.id, b)) && !h.withholds(o, m, audio) {
 			others = append(others, o)
 		}
 	}
