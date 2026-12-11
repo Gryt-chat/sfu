@@ -188,7 +188,16 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 	}
 	s.addr = addr
 	m := s.member
+	var echo []byte
+	if len(secret) == 0 {
+		// The engine only counts a path as up once something comes back, and a muted room forwards nothing.
+		s.out++
+		echo = seal(s.aead, dirFromSFU, s.id, s.out, make([]byte, senderBytes+s.header), nil)
+	}
 	s.mu.Unlock()
+	if echo != nil {
+		_, _ = u.conn.WriteToUDP(echo, addr)
+	}
 	if m == nil {
 		m = s.hub.join(s.roomID, s.peerID, s, func() {
 			u.mu.Lock()

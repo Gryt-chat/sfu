@@ -146,3 +146,40 @@ func TestUDPForwardsSealedForEachReceiver(t *testing.T) {
 		t.Fatal("a dropped peer's packet still reached B")
 	}
 }
+
+// A keep-alive is answered with an empty packet from sender 0, so an engine alone in a room still finds its route.
+func TestUDPAnswersAKeepAlive(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	u := &udpListener{conn: conn, hosts: []string{"127.0.0.1"}, port: conn.LocalAddr().(*net.UDPAddr).Port, hub: newHub(), sessions: map[uint32]*udpSession{}}
+	go func() { _ = u.serve() }()
+
+	o, _ := u.offer("a", "room", time.Now())
+	c, sfu, key := dialOffer(t, o)
+	aead, _ := chacha20poly1305.New(key)
+	if _, err := c.WriteToUDP(seal(aead, dirToSFU, o.Session, 1, make([]byte, headerBytes), nil), sfu); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := c.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no answer to a keep-alive: %v", err)
+	}
+	var r replay
+	clear, secret, ok := open(aead, dirFromSFU, buf[:n], senderBytes+headerBytes, &r)
+	if !ok || len(secret) != 0 || !bytes.Equal(clear, make([]byte, senderBytes+headerBytes)) {
+		t.Fatalf("want an empty packet from sender 0, got ok=%v clear=%x secret=%d bytes", ok, clear, len(secret))
+	}
+
+	// Audio is not echoed back to its sender.
+	pkt := packet(20)
+	_, _ = c.WriteToUDP(seal(aead, dirToSFU, o.Session, 2, pkt[:headerBytes], pkt[headerBytes:]), sfu)
+	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, _, err := c.ReadFromUDP(buf); err == nil {
+		t.Fatal("a packet with audio came back to its sender")
+	}
+}
