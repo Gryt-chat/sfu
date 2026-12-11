@@ -121,6 +121,8 @@ func (h *Handler) handleClientConnection(conn *ThreadSafeWriter, clientID string
 		live := auth.NewLive(claims)
 		h.live.add(clientID, joinData.RoomID, joinData.UserID, live)
 		defer h.live.remove(clientID)
+		h.conns.Store(clientID, conn)
+		defer h.conns.Delete(clientID)
 
 		// Add peer to room managers with recovery
 		err = recovery.SafeExecuteWithContext("WEBSOCKET", "ADD_PEER_TO_ROOM", clientID, joinData.RoomID, "Adding peer to room", func() error {

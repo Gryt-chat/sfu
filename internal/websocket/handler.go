@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -91,6 +92,7 @@ type AudioTransport interface {
 	MaySpeak(fn func(peerID string) bool)
 	MayShare(fn func(peerID, capability string) bool)
 	Withhold(fn func(roomID, to, from string, audio bool) bool)
+	OnSpent(fn func(peerID string))
 }
 
 type Handler struct {
@@ -102,6 +104,15 @@ type Handler struct {
 	roomManager   *room.Manager
 	coordinator   Coordinator
 	live          livePeers
+	// conns is each joined client's WebSocket, by client id.
+	conns sync.Map
+}
+
+// hangUp closes a client's WebSocket with a code it reconnects on, so it gets a new voice session.
+func (h *Handler) hangUp(clientID string) {
+	if c, ok := h.conns.Load(clientID); ok {
+		_ = c.(*ThreadSafeWriter).CloseWithReason(websocket.CloseServiceRestart, "voice session spent")
+	}
 }
 
 // NewHandler creates a new WebSocket handler
@@ -112,6 +123,7 @@ func (h *Handler) SetAudioTransport(a AudioTransport) {
 	a.MaySpeak(h.live.maySpeak)
 	a.MayShare(h.live.mayShare)
 	a.Withhold(h.roomManager.Withheld)
+	a.OnSpent(h.hangUp)
 	if v, ok := a.(interface {
 		OnVideoSenders(fn func(roomID string, senders map[string]uint32))
 	}); ok {

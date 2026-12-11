@@ -39,6 +39,7 @@ type udpSession struct {
 	conn           *net.UDPConn
 	hub            *hub
 	header         int
+	spent          func(peerID string)
 
 	mu     sync.Mutex
 	addr   *net.UDPAddr
@@ -93,11 +94,14 @@ func (s *udpSession) sendTo(addr *net.UDPAddr, b []byte) error {
 	return err
 }
 
-// end drops a session whose counter has run out rather than reuse a nonce; the client has to join again.
+// end drops a session whose counter has run out rather than reuse a nonce, and has its peer join again.
 func (s *udpSession) end(m *member) {
 	if m != nil {
 		m.close()
 		s.hub.leave(m)
+	}
+	if s.spent != nil {
+		s.spent(s.peerID)
 	}
 }
 
@@ -114,6 +118,7 @@ type udpListener struct {
 	hub   *hub
 	// video is nil unless the server turned video on.
 	video *hub
+	spent func(peerID string)
 
 	mu       sync.Mutex
 	sessions map[uint32]*udpSession
@@ -131,7 +136,7 @@ func (s *Server) ListenUDP(port int) error {
 	// The OS default buffer holds far fewer, and a piece lost here is one no resend can bring back.
 	_ = conn.SetReadBuffer(socketBuffer)
 	_ = conn.SetWriteBuffer(socketBuffer)
-	u := &udpListener{conn: conn, hosts: s.hosts, port: port, hub: s.hub, video: s.video, sessions: map[uint32]*udpSession{}}
+	u := &udpListener{conn: conn, hosts: s.hosts, port: port, hub: s.hub, video: s.video, spent: s.spent, sessions: map[uint32]*udpSession{}}
 	s.mu.Lock()
 	s.udp = u
 	s.mu.Unlock()
@@ -174,7 +179,7 @@ func (u *udpListener) offerOn(h *hub, peerID, roomID string, now time.Time) (*UD
 		}
 		id = binary.BigEndian.Uint32(b[:])
 	}
-	u.sessions[id] = &udpSession{id: id, aead: aead, peerID: peerID, roomID: roomID, created: now, conn: u.conn, hub: h, header: h.kind.header}
+	u.sessions[id] = &udpSession{id: id, aead: aead, peerID: peerID, roomID: roomID, created: now, conn: u.conn, hub: h, header: h.kind.header, spent: u.spent}
 	addrs := make([]string, 0, len(u.hosts))
 	for _, h := range u.hosts {
 		addrs = append(addrs, net.JoinHostPort(h, strconv.Itoa(u.port)))
