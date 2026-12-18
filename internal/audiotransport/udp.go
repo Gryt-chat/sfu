@@ -241,7 +241,12 @@ func (u *udpListener) receive(b []byte, addr *net.UDPAddr, now time.Time) {
 		s.heard = now
 	}
 	m := s.member
+	header := s.header
 	s.mu.Unlock()
+	if home && len(secret) == 0 {
+		// The engine only counts a path as up once something comes back, and a muted room forwards nothing.
+		_ = s.sendTo(addr, make([]byte, senderBytes+header))
+	}
 	if !home && newest && u.follow(s, addr, clear, secret, now) {
 		return
 	}
