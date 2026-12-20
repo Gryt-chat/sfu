@@ -104,6 +104,8 @@ type Handler struct {
 	roomManager   *room.Manager
 	coordinator   Coordinator
 	live          livePeers
+	// virtualNames keeps a virtual member's name and hub entry in step across server connections.
+	virtualNames sync.Mutex
 	// conns is each joined client's WebSocket, by client id.
 	conns sync.Map
 }
