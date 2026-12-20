@@ -50,3 +50,33 @@ func TestVirtualVoiceAnswersOnlyToTheRoomsServer(t *testing.T) {
 		t.Fatal("the member stayed in the sender map")
 	}
 }
+
+// A server connection that closes after its replacement re-added the member leaves the name in place.
+func TestAStaleServerConnectionKeepsItsSuccessorsName(t *testing.T) {
+	rooms := room.NewManager(false)
+	if err := rooms.RegisterServer("srv-a", "secret-a", "srv-a_room"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	audio := audiotransport.New(0, nil)
+	h := &Handler{config: &config.Config{}, roomManager: rooms, audio: audio}
+	data, _ := json.Marshal(types.VirtualVoiceData{RoomID: "srv-a_room", UserID: "discord:7", ServerID: "srv-a", ServerPassword: "secret-a"})
+	stale, fresh := &virtualSet{}, &virtualSet{}
+	for _, set := range []*virtualSet{stale, fresh} {
+		if err := h.handleVirtualJoin(nil, set, string(data)); err != nil {
+			t.Fatalf("handleVirtualJoin: %v", err)
+		}
+	}
+
+	h.leaveAllVirtual(stale)
+	if _, ok := audio.Senders("srv-a_room")["virtual:discord:7"]; !ok {
+		t.Fatal("the stale connection took the new member out of the room")
+	}
+	if user, ok := h.live.userOf("virtual:discord:7"); !ok || user != "discord:7" {
+		t.Fatal("the stale connection took the new member's name")
+	}
+
+	h.leaveAllVirtual(fresh)
+	if _, ok := h.live.userOf("virtual:discord:7"); ok {
+		t.Fatal("the name stayed after the last connection went")
+	}
+}

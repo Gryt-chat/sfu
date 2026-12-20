@@ -125,7 +125,10 @@ func (h *Handler) leaveVirtual(set *virtualSet, peerID string) {
 		if p.stop != nil {
 			close(p.stop)
 		}
-		h.live.remove(peerID)
+		// Another server connection may have taken this peer over, and it still needs the name.
+		if _, taken := h.audio.Senders(p.roomID)[peerID]; !taken {
+			h.live.removeIn(peerID, p.roomID)
+		}
 	}
 }
 

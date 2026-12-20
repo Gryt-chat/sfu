@@ -35,6 +35,15 @@ func (p *livePeers) remove(clientID string) {
 	delete(p.peers, clientID)
 }
 
+// removeIn forgets a peer only while its entry is still for roomID.
+func (p *livePeers) removeIn(clientID, roomID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if peer, ok := p.peers[clientID]; ok && peer.roomID == roomID {
+		delete(p.peers, clientID)
+	}
+}
+
 // userOf is the user a connected peer joined as.
 func (p *livePeers) userOf(clientID string) (string, bool) {
 	p.mu.Lock()
