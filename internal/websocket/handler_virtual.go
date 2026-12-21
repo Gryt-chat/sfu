@@ -89,6 +89,7 @@ func (h *Handler) handleVirtualJoin(conn *ThreadSafeWriter, set *virtualSet, dat
 		}
 	}
 	set.mu.Lock()
+	h.virtualNames.Lock()
 	if set.peers == nil {
 		set.peers = make(map[string]virtualPeer)
 	}
@@ -101,6 +102,7 @@ func (h *Handler) handleVirtualJoin(conn *ThreadSafeWriter, set *virtualSet, dat
 	// In live first, so the sender map the join triggers already names the user.
 	h.live.add(peerID, req.RoomID, req.UserID, nil)
 	set.peers[peerID] = virtualPeer{v: h.audio.JoinVirtual(req.RoomID, peerID, out), roomID: req.RoomID, stop: done}
+	h.virtualNames.Unlock()
 	set.mu.Unlock()
 	h.debugLog("🌉 virtual voice: %s joined room %s (listen=%v)", req.UserID, req.RoomID, req.Listen)
 	return nil
@@ -121,11 +123,16 @@ func (h *Handler) leaveVirtual(set *virtualSet, peerID string) {
 	delete(set.peers, peerID)
 	set.mu.Unlock()
 	if ok {
+		h.virtualNames.Lock()
+		defer h.virtualNames.Unlock()
 		p.v.Leave()
 		if p.stop != nil {
 			close(p.stop)
 		}
-		h.live.remove(peerID)
+		// Another server connection may have taken this peer over, and it still needs the name.
+		if _, taken := h.audio.Senders(p.roomID)[peerID]; !taken {
+			h.live.removeIn(peerID, p.roomID)
+		}
 	}
 }
 
